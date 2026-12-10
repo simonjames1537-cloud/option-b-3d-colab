@@ -200,6 +200,8 @@ def subprocess_env() -> dict:
     (nvdiffrast JIT-compiles its CUDA plugin and needs nvcc + ninja)."""
     env = os.environ.copy()
     env.setdefault("PYTHONUNBUFFERED", "1")
+    # Reduce fragmentation OOM risk; must be set before CUDA allocator is initialized.
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     cuda_home = env.get("CUDA_HOME") or env.get("CUDA_PATH")
     if not cuda_home:
         for candidate in ("/usr/local/cuda", "/usr/lib/cuda"):
@@ -290,6 +292,21 @@ def patch_instantmesh_compat(repo_path: Path) -> list[str]:
                 "torch.load(model_ckpt_path, map_location='cpu', weights_only=False)",
             )
             applied.append("weights_only=False for the Lightning reconstruction checkpoint")
+
+        old_del = "# delete pipeline to save memory\ndel pipeline"
+        new_del = """# delete pipeline to save memory
+del pipeline
+try:
+    del rembg_session
+except NameError:
+    pass
+import gc
+gc.collect()
+if torch.cuda.is_available():
+    torch.cuda.empty_cache()"""
+        if old_del in text and "torch.cuda.empty_cache()" not in text.split("# delete pipeline to save memory", 1)[-1][:200]:
+            text = text.replace(old_del, new_del)
+            applied.append("free diffusion/rembg memory before reconstruction")
 
         if text != original:
             run_py.write_text(text, encoding="utf-8")
