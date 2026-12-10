@@ -272,10 +272,48 @@ except ImportError:
     return applied
 
 
+def _pkg_version(name: str) -> str | None:
+    try:
+        from importlib.metadata import version
+        return version(name)
+    except Exception:
+        return None
+
+
+def _runtime_compat_repairs() -> list[str]:
+    """Detect known-broken package combos (e.g. leftover from a bad downgrade)."""
+    repairs: list[str] = []
+    # The earlier bad run downgraded huggingface_hub to 0.17.3, which breaks
+    # diffusers 0.43.0 (ImportError: cannot import name 'HF_HOME' ...).
+    if importlib.util.find_spec("diffusers") is not None:
+        try:
+            from huggingface_hub.constants import HF_HOME  # noqa: F401
+        except Exception:
+            repairs.append("huggingface_hub>=1.32.0,<3.0")
+    # The bad run also downgraded transformers/tokenizers; restore compatible versions.
+    tv = _pkg_version("transformers")
+    if tv and tv.startswith("4.34."):
+        repairs.append("transformers>=4.41.0,<6.0")
+    tokv = _pkg_version("tokenizers")
+    if tokv and tokv.startswith("0.14."):
+        repairs.append("tokenizers>=0.19,<1.0")
+    # De-dup while preserving order.
+    seen: set[str] = set()
+    out: list[str] = []
+    for r in repairs:
+        k = r.lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(r)
+    return out
+
+
 def install_dependencies(log_path: Path) -> None:
     missing = [name for name in REQUIRED_MODULES if importlib.util.find_spec(name) is None]
     nvdiffrast_missing = importlib.util.find_spec("nvdiffrast") is None
-    if not missing and not nvdiffrast_missing:
+    repairs = _runtime_compat_repairs()
+    if not missing and not nvdiffrast_missing and not repairs:
         print("[3D-B] InstantMesh Python dependencies already available.", flush=True)
         return
 
@@ -304,6 +342,10 @@ def install_dependencies(log_path: Path) -> None:
         if importlib.util.find_spec(extra) is None:
             packages.append(extra)
 
+    for r in repairs:
+        print(f"[3D-B] Detected broken runtime package state; will install: {r}", flush=True)
+        packages.append(r)
+
     # De-dup while preserving order.
     seen = set()
     deduped = []
@@ -315,8 +357,8 @@ def install_dependencies(log_path: Path) -> None:
         deduped.append(pkg)
 
     if deduped:
-        print(f"[3D-B] Installing missing dependencies: {', '.join(deduped)}", flush=True)
-        code = run_logged([sys.executable, "-m", "pip", "install", *deduped], log_path)
+        print(f"[3D-B] Installing dependencies: {', '.join(deduped)}", flush=True)
+        code = run_logged([sys.executable, "-m", "pip", "install", "-U", *deduped], log_path)
         if code:
             tail = log_path.read_text(encoding="utf-8", errors="replace")[-5000:]
             raise RuntimeError(f"Dependency installation failed with exit code {code}.\nLast installer output:\n{tail}")
@@ -331,6 +373,9 @@ def install_dependencies(log_path: Path) -> None:
     still_missing = [name for name in REQUIRED_MODULES if importlib.util.find_spec(name) is None]
     if importlib.util.find_spec("nvdiffrast") is None:
         still_missing.append("nvdiffrast")
+    repairs_after = _runtime_compat_repairs()
+    if repairs_after:
+        still_missing.append("runtime compat repairs still needed: " + ", ".join(repairs_after))
     if still_missing:
         raise RuntimeError("Dependency checks still failing after install: " + ", ".join(still_missing))
 
