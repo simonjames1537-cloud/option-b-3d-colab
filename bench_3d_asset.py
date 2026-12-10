@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 import platform
@@ -41,28 +40,55 @@ DEFAULT_CONFIG = {
     "export_texmap": False,
     "save_video": False,
     "install_dependencies": True,
+    "dependency_profile": "modern",
     "require_cuda": True,
 }
-REQUIRED_MODULES = (
-    "omegaconf",
-    "PIL",
-    "einops",
-    "transformers",
-    "diffusers",
-    "pytorch_lightning",
-    "huggingface_hub",
-    "rembg",
-    "onnxruntime",
-    "trimesh",
-    "xatlas",
-    "mcubes",  # pip package: PyMCubes
-    "imageio",
-)
+# Import name -> pip package, for modules whose names differ.
+MODULE_TO_PACKAGE = {
+    "PIL": "Pillow",
+    "cv2": "opencv-python-headless",
+    "pytorch_lightning": "pytorch-lightning",
+    "huggingface_hub": "huggingface-hub",
+    "mcubes": "PyMCubes",
+    "rembg": "rembg[cpu]",
+}
 
-# Pinned InstantMesh (08822c5) expects transformers 4.34.x APIs (e.g.
-# find_pruneable_heads_and_indices in transformers.pytorch_utils).
-TRANSFORMERS_COMPAT_SPEC = "transformers==4.34.1"
+# Coherent package sets used when the runtime's diffusers/transformers/hub stack is
+# broken. "modern" lets pip pick the newest mutually-compatible set (diffusers>=0.43
+# needs huggingface_hub>=1.32, transformers 5.x needs hub>=2.4). "legacy" pins an older,
+# mutually-compatible 4.x set that keeps the API InstantMesh's vendored DINO was written
+# against (untested on Colab; use it if "modern" fails inside InstantMesh's own code).
+DEPENDENCY_PROFILES = {
+    "modern": ["diffusers", "transformers", "huggingface_hub", "tokenizers"],
+    "legacy": ["diffusers==0.30.3", "transformers==4.44.2", "huggingface_hub==0.24.7", "tokenizers==0.19.1"],
+}
 
+# Run in a subprocess so it sees on-disk packages, not modules cached in this process.
+# It imports exactly what InstantMesh's run.py will import (after compat patches).
+IMPORT_SMOKE_TEST = r"""
+import importlib, json, os, sys
+repo = sys.argv[1]
+os.chdir(repo)
+sys.path.insert(0, repo)
+targets = [
+    "torch", "torchvision", "numpy", "PIL", "cv2", "einops", "omegaconf",
+    "pytorch_lightning", "huggingface_hub", "tokenizers", "transformers", "diffusers",
+    "rembg", "onnxruntime", "trimesh", "xatlas", "mcubes", "imageio", "nvdiffrast.torch",
+    "zero123plus.pipeline", "src.models.encoder.dino", "src.models.lrm_mesh",
+    "src.utils.mesh_util", "src.utils.infer_util",
+]
+failures = []
+for target in targets:
+    try:
+        importlib.import_module(target)
+    except Exception as exc:
+        failures.append({
+            "target": target,
+            "error": f"{type(exc).__name__}: {exc}"[:300],
+            "missing_module": exc.name if isinstance(exc, ModuleNotFoundError) else None,
+        })
+print("SMOKE_JSON:" + json.dumps(failures))
+"""
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -103,6 +129,9 @@ def load_config(config_path: str | None) -> dict:
     config["scale"] = float(config.get("scale", 1.0))
     config["distance"] = float(config.get("distance", 4.5))
     config["view"] = int(config.get("view", 6))
+    config["dependency_profile"] = str(config.get("dependency_profile") or "modern").strip().lower()
+    if config["dependency_profile"] not in DEPENDENCY_PROFILES:
+        raise ValueError(f"dependency_profile must be one of: {', '.join(DEPENDENCY_PROFILES)}.")
     for key in ("remove_background", "export_texmap", "save_video", "install_dependencies", "require_cuda"):
         config[key] = bool(config.get(key, DEFAULT_CONFIG[key]))
 
@@ -166,6 +195,25 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def subprocess_env() -> dict:
+    """Environment for child processes: unbuffered logs and a discoverable CUDA toolkit
+    (nvdiffrast JIT-compiles its CUDA plugin and needs nvcc + ninja)."""
+    env = os.environ.copy()
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    cuda_home = env.get("CUDA_HOME") or env.get("CUDA_PATH")
+    if not cuda_home:
+        for candidate in ("/usr/local/cuda", "/usr/lib/cuda"):
+            if (Path(candidate) / "bin" / "nvcc").is_file():
+                cuda_home = candidate
+                break
+    if cuda_home:
+        env.setdefault("CUDA_HOME", cuda_home)
+        bin_dir = str(Path(cuda_home) / "bin")
+        if bin_dir not in env.get("PATH", "").split(os.pathsep):
+            env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+    return env
+
+
 def run_logged(command: list[str], log_path: Path, cwd: Path | None = None) -> int:
     print("[3D-B] " + " ".join(command), flush=True)
     with log_path.open("a", encoding="utf-8") as log:
@@ -173,6 +221,7 @@ def run_logged(command: list[str], log_path: Path, cwd: Path | None = None) -> i
         process = subprocess.Popen(
             command,
             cwd=str(cwd) if cwd else None,
+            env=subprocess_env(),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -214,200 +263,188 @@ def ensure_repo(repo_path: Path, log_path: Path) -> None:
 
 
 def patch_instantmesh_compat(repo_path: Path) -> list[str]:
-    """Apply small compatibility patches to the pinned upstream InstantMesh.
-
-    - Newer diffusers/HF stacks require trust_remote_code=True for Zero123++ custom pipeline.
-    - transformers>=5 removed pytorch_utils pruning helpers used by InstantMesh vendored
-      DINO ViT; head pruning is unused during inference, so provide a safe fallback
-      instead of downgrading transformers (which breaks diffusers/huggingface_hub).
-
-    Patches are idempotent and only touch known locations.
-    """
+    """Apply idempotent compatibility patches for current Transformers/Diffusers/PyTorch."""
     applied: list[str] = []
 
     run_py = repo_path / "run.py"
-    text = run_py.read_text(encoding="utf-8")
-    if 'custom_pipeline="zero123plus"' in text and "trust_remote_code=True" not in text.split('custom_pipeline="zero123plus"', 1)[1].split(")", 1)[0]:
-        old_call = """pipeline = DiffusionPipeline.from_pretrained(
-    "sudo-ai/zero123plus-v1.2", 
-    custom_pipeline="zero123plus",
-    torch_dtype=torch.float16,
-)"""
-        new_call = """pipeline = DiffusionPipeline.from_pretrained(
-    "sudo-ai/zero123plus-v1.2",
-    custom_pipeline="zero123plus",
-    torch_dtype=torch.float16,
-    trust_remote_code=True,
-)"""
-        if old_call in text:
-            text = text.replace(old_call, new_call)
-            applied.append("trust_remote_code=True for Zero123++ pipeline")
-        else:
-            marker = 'custom_pipeline="zero123plus",'
-            idx = text.find(marker)
-            if idx != -1:
-                window = text[idx:idx + 400]
-                if "torch_dtype=torch.float16," in window and "trust_remote_code=True" not in window:
-                    text = text.replace("torch_dtype=torch.float16,", "torch_dtype=torch.float16,\n        trust_remote_code=True,", 1)
-                    applied.append("trust_remote_code=True for Zero123++ pipeline (fallback)")
-    if "trust_remote_code=True for Zero123++ pipeline" in " ".join(applied) or ("custom_pipeline=\"zero123plus\"" in text and "trust_remote_code=True" in text.split('custom_pipeline="zero123plus"', 1)[1].split(")", 1)[0]):
-        run_py.write_text(text, encoding="utf-8")
+    if run_py.is_file():
+        text = run_py.read_text(encoding="utf-8")
+        original = text
+
+        marker = 'custom_pipeline="zero123plus"'
+        idx = text.find(marker)
+        if idx != -1:
+            close = text.find("\n)", idx)
+            call_tail = text[idx:close] if close != -1 else text[idx:idx + 300]
+            if "trust_remote_code" not in call_tail:
+                if close != -1:
+                    text = text[:close].rstrip() + "\n    trust_remote_code=True," + text[close:]
+                else:
+                    text = text.replace(marker + ",", marker + ", trust_remote_code=True,", 1)
+                applied.append("trust_remote_code=True for Zero123++ pipeline")
+
+        old_load = "torch.load(model_ckpt_path, map_location='cpu')"
+        if old_load in text:
+            text = text.replace(
+                old_load,
+                "torch.load(model_ckpt_path, map_location='cpu', weights_only=False)",
+            )
+            applied.append("weights_only=False for the Lightning reconstruction checkpoint")
+
+        if text != original:
+            run_py.write_text(text, encoding="utf-8")
 
     dino_py = repo_path / "src" / "models" / "encoder" / "dino.py"
-    if dino_py.is_file():
-        dino = dino_py.read_text(encoding="utf-8")
-        target = "from transformers.pytorch_utils import find_pruneable_heads_and_indices, prune_linear_layer"
-        replacement = """try:
+    if not dino_py.is_file():
+        raise RuntimeError(f"InstantMesh DINO encoder file not found: {dino_py}")
+
+    dino = dino_py.read_text(encoding="utf-8")
+    original_dino = dino
+
+    target = "from transformers.pytorch_utils import find_pruneable_heads_and_indices, prune_linear_layer"
+    replacement = """try:
     from transformers.pytorch_utils import find_pruneable_heads_and_indices, prune_linear_layer
 except ImportError:
-    # transformers>=5 removed these helpers; InstantMesh only uses them for optional head pruning.
+    # Optional head pruning is not used during InstantMesh inference.
     def find_pruneable_heads_and_indices(heads, n_heads, head_size, already_pruned_heads):
-        raise RuntimeError("Head pruning unavailable with this transformers version")
+        raise RuntimeError("Head pruning is unavailable with this Transformers version")
 
     def prune_linear_layer(layer, index, dim=0):
-        raise RuntimeError("Head pruning unavailable with this transformers version")"""
-        if target in dino and "Head pruning unavailable with this transformers version" not in dino:
-            dino_py.write_text(dino.replace(target, replacement), encoding="utf-8")
-            applied.append("transformers pruning-helper compat for dino.py")
+        raise RuntimeError("Head pruning is unavailable with this Transformers version")"""
+    if target in dino and "Head pruning is unavailable with this Transformers version" not in dino:
+        dino = dino.replace(target, replacement)
+        applied.append("Transformers pruning-helper compatibility")
+
+    # Transformers 5 removed PreTrainedModel.get_head_mask. At inference the
+    # InstantMesh call uses head_mask=None, for which the old helper returned
+    # one None entry per transformer layer. Match that behavior exactly.
+    mask_pattern = re.compile(
+        r"^(?P<indent>[ \t]*)head_mask\s*=\s*self\.get_head_mask\(\s*head_mask\s*,\s*self\.config\.num_hidden_layers\s*\)\s*$",
+        re.MULTILINE,
+    )
+    if mask_pattern.search(dino):
+        def replace_mask(match):
+            indent = match.group("indent")
+            return (
+                f"{indent}if hasattr(self, 'get_head_mask'):\n"
+                f"{indent}    head_mask = self.get_head_mask(head_mask, self.config.num_hidden_layers)\n"
+                f"{indent}elif head_mask is None:\n"
+                f"{indent}    head_mask = [None] * self.config.num_hidden_layers\n"
+                f"{indent}else:\n"
+                f"{indent}    raise RuntimeError('Non-empty head_mask is unsupported by this InstantMesh compatibility patch')"
+            )
+        dino = mask_pattern.sub(replace_mask, dino, count=1)
+        applied.append("get_head_mask fallback for Transformers 5")
+
+    if "self.config.use_return_dict" in dino:
+        dino = dino.replace("self.config.use_return_dict", "self.config.return_dict")
+        applied.append("return_dict config property")
+
+    if re.search(r"^\s*head_mask\s*=\s*self\.get_head_mask\(", dino, re.MULTILINE):
+        raise RuntimeError(
+            "Could not patch the get_head_mask call in dino.py. The upstream source differs from the expected InstantMesh revision."
+        )
+
+    if dino != original_dino:
+        dino_py.write_text(dino, encoding="utf-8")
+
+    verified = dino_py.read_text(encoding="utf-8")
+    if re.search(r"^\s*head_mask\s*=\s*self\.get_head_mask\(", verified, re.MULTILINE):
+        raise RuntimeError("DINO compatibility patch verification failed: get_head_mask call remains.")
+
     return applied
 
 
-def _pkg_version(name: str) -> str | None:
-    try:
-        from importlib.metadata import version
-        return version(name)
-    except Exception:
-        return None
-
-
-def _runtime_compat_repairs() -> list[str]:
-    """Detect known-broken package combos (e.g. leftover from a bad downgrade).
-
-    Runs in a subprocess so post-install checks see on-disk package state rather
-    than stale modules cached in this process.
-    """
-    code = r"""
-import importlib.util, json
-repairs = []
-# The earlier bad run downgraded huggingface_hub to 0.17.3, which breaks
-# diffusers 0.43.0 (ImportError: cannot import name 'HF_HOME' ...).
-if importlib.util.find_spec('diffusers') is not None:
-    try:
-        from huggingface_hub.constants import HF_HOME  # noqa: F401
-    except Exception:
-        repairs.append('huggingface_hub>=1.32.0,<3.0')
-try:
+def package_versions() -> dict:
     from importlib.metadata import version
-except Exception:
-    version = lambda name: None
-try:
-    tv = version('transformers')
-except Exception:
-    tv = None
-if tv and str(tv).startswith('4.34.'):
-    repairs.append('transformers>=4.41.0,<6.0')
-try:
-    tokv = version('tokenizers')
-except Exception:
-    tokv = None
-if tokv and str(tokv).startswith('0.14.'):
-    repairs.append('tokenizers>=0.19,<1.0')
-seen=set(); out=[]
-for r in repairs:
-    k=r.lower()
-    if k in seen: continue
-    seen.add(k); out.append(r)
-print(json.dumps(out))
-"""
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-    if proc.returncode != 0:
-        return []
-    try:
-        data = json.loads((proc.stdout or "").strip() or "[]")
-        return [str(x) for x in data] if isinstance(data, list) else []
-    except Exception:
-        return []
+
+    versions = {}
+    for name in ("torch", "torchvision", "diffusers", "transformers", "huggingface_hub", "tokenizers", "xformers", "numpy"):
+        try:
+            versions[name] = version(name)
+        except Exception:
+            pass
+    return versions
 
 
-def install_dependencies(log_path: Path) -> None:
-    missing = [name for name in REQUIRED_MODULES if importlib.util.find_spec(name) is None]
-    nvdiffrast_missing = importlib.util.find_spec("nvdiffrast") is None
-    repairs = _runtime_compat_repairs()
-    if not missing and not nvdiffrast_missing and not repairs:
+def import_smoke_test(repo_path: Path) -> list[dict]:
+    """Import everything run.py needs in a fresh interpreter; return the failures."""
+    proc = subprocess.run(
+        [sys.executable, "-c", IMPORT_SMOKE_TEST, str(repo_path)],
+        capture_output=True, text=True, env=subprocess_env(),
+    )
+    for line in reversed((proc.stdout or "").splitlines()):
+        if line.startswith("SMOKE_JSON:"):
+            return json.loads(line[len("SMOKE_JSON:"):])
+    raise RuntimeError(
+        f"Import smoke test crashed (exit {proc.returncode}).\n{(proc.stderr or proc.stdout or '')[-2000:]}"
+    )
+
+
+def _format_failures(failures: list[dict]) -> str:
+    return "\n".join(f"  - {f['target']}: {f['error']}" for f in failures)
+
+
+def install_dependencies(log_path: Path, repo_path: Path, profile: str = "modern") -> dict:
+    """Install only what is actually broken/missing, verified by real imports.
+
+    Returns the resolved package versions.
+    """
+    failures = import_smoke_test(repo_path)
+    if not failures:
         print("[3D-B] InstantMesh Python dependencies already available.", flush=True)
-        return
+        return package_versions()
 
-    packages = []
-    module_to_package = {
-        "PIL": "Pillow",
-        "pytorch_lightning": "pytorch-lightning",
-        "huggingface_hub": "huggingface-hub",
-        "onnxruntime": "onnxruntime",
-        "mcubes": "PyMCubes",
-    }
-    for name in missing:
-        if name == "rembg":
-            packages.append("rembg[cpu]")
+    print("[3D-B] Import check found problems:\n" + _format_failures(failures), flush=True)
+    packages: list[str] = []
+    need_nvdiffrast = False
+    needs_stack_repair = False
+    for failure in failures:
+        module = failure.get("missing_module")
+        root = module.split(".")[0] if module else None
+        if root == "torch":
+            raise RuntimeError("PyTorch is missing. Use a CUDA-enabled runtime with PyTorch installed.")
+        if root == "nvdiffrast":
+            need_nvdiffrast = True
+        elif root and root not in ("src", "zero123plus"):
+            packages.append(MODULE_TO_PACKAGE.get(root, root))
         else:
-            packages.append(module_to_package.get(name, name))
-    # Common runtime deps used by InstantMesh imports/configs.
-    for extra in ("numpy", "torchvision", "tqdm", "scipy", "ninja"):
-        if extra == "numpy":
-            try:
-                import numpy  # noqa: F401
-                continue
-            except Exception:
-                packages.append("numpy")
-                continue
-        if importlib.util.find_spec(extra) is None:
-            packages.append(extra)
+            # Import-time error inside a package or the repo (API drift, bad hub version, ...).
+            needs_stack_repair = True
 
-    for r in repairs:
-        print(f"[3D-B] Detected broken runtime package state; will install: {r}", flush=True)
-        packages.append(r)
+    if needs_stack_repair:
+        print(f"[3D-B] Repairing diffusers/transformers/hub stack (profile={profile}).", flush=True)
+        packages.extend(DEPENDENCY_PROFILES[profile])
+    if shutil.which("ninja", path=subprocess_env().get("PATH")) is None:
+        packages.append("ninja")
 
-    # De-dup while preserving order.
-    seen = set()
-    deduped = []
-    for pkg in packages:
-        key = pkg.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        deduped.append(pkg)
-
-    if deduped:
-        print(f"[3D-B] Installing dependencies: {', '.join(deduped)}", flush=True)
-        code = run_logged([sys.executable, "-m", "pip", "install", "-U", *deduped], log_path)
+    packages = list(dict.fromkeys(packages))
+    if packages:
+        print(f"[3D-B] Installing: {', '.join(packages)}", flush=True)
+        code = run_logged([sys.executable, "-m", "pip", "install", "-U", *packages], log_path)
         if code:
             tail = log_path.read_text(encoding="utf-8", errors="replace")[-5000:]
             raise RuntimeError(f"Dependency installation failed with exit code {code}.\nLast installer output:\n{tail}")
 
-    if importlib.util.find_spec("nvdiffrast") is None:
+    if need_nvdiffrast:
+        if shutil.which("nvcc", path=subprocess_env().get("PATH")) is None:
+            print("[3D-B] WARNING: nvcc not found; nvdiffrast compiles its CUDA plugin at first use and may fail.", flush=True)
         print("[3D-B] Installing nvdiffrast from source against the active PyTorch environment.", flush=True)
         code = run_logged([sys.executable, "-m", "pip", "install", "--no-build-isolation", NVDIFFRAST_REQUIREMENT], log_path)
         if code:
             tail = log_path.read_text(encoding="utf-8", errors="replace")[-5000:]
             raise RuntimeError(f"nvdiffrast installation failed with exit code {code}.\nLast installer output:\n{tail}")
 
-    still_missing = [name for name in REQUIRED_MODULES if importlib.util.find_spec(name) is None]
-    if importlib.util.find_spec("nvdiffrast") is None:
-        still_missing.append("nvdiffrast")
-    repairs_after = _runtime_compat_repairs()
-    if repairs_after:
-        still_missing.append("runtime compat repairs still needed: " + ", ".join(repairs_after))
-    if still_missing:
-        raise RuntimeError("Dependency checks still failing after install: " + ", ".join(still_missing))
-
-    # Log resolved versions (useful when Colab runtime packages drift).
-    version_names = ["torch", "diffusers", "transformers", "huggingface_hub", "tokenizers", "xformers"]
-    resolved = []
-    for name in version_names:
-        v = _pkg_version(name)
-        if v:
-            resolved.append(f"{name}={v}")
-    if resolved:
-        print("[3D-B] Resolved runtime package versions: " + ", ".join(resolved), flush=True)
+    remaining = import_smoke_test(repo_path)
+    if remaining:
+        raise RuntimeError(
+            "Imports still failing after install:\n" + _format_failures(remaining)
+            + "\nTry Runtime -> Disconnect and delete runtime, or set dependency_profile to 'legacy' "
+            "(--dependency-profile legacy)."
+        )
+    versions = package_versions()
+    print("[3D-B] Resolved runtime package versions: " + ", ".join(f"{k}={v}" for k, v in versions.items()), flush=True)
+    return versions
 
 
 def torch_info() -> dict:
@@ -545,6 +582,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-cpu", action="store_true", help="Allow CPU run (very slow; not recommended).")
     parser.add_argument("--validate-only", action="store_true", help="Validate config/input without cloning or running the model.")
     parser.add_argument("--no-install-dependencies", action="store_true")
+    parser.add_argument("--dependency-profile", choices=sorted(DEPENDENCY_PROFILES), default=None,
+                        help="Package set used to repair the diffusers/transformers stack (default: modern).")
     args = parser.parse_args(argv)
 
     started = time.perf_counter()
@@ -584,6 +623,7 @@ def main(argv: list[str] | None = None) -> int:
             "save_video": args.save_video,
             "remove_background": False if args.no_remove_bg else None,
             "install_dependencies": False if args.no_install_dependencies else None,
+            "dependency_profile": args.dependency_profile,
             "require_cuda": False if args.allow_cpu else None,
         }
         config.update({key: value for key, value in overrides.items() if value is not None})
@@ -642,7 +682,22 @@ def main(argv: list[str] | None = None) -> int:
             result["model_config"] = str(model_config)
 
             if config["install_dependencies"]:
-                install_dependencies(log_path)
+                result["package_versions"] = install_dependencies(log_path, repo_path, config["dependency_profile"])
+            else:
+                result["package_versions"] = package_versions()
+
+            # Reapply and verify compatibility after dependency installation and
+            # immediately before inference.
+            post_install_patches = patch_instantmesh_compat(repo_path)
+            if post_install_patches:
+                print(
+                    "[3D-B] Applied post-install compatibility patches: "
+                    + "; ".join(post_install_patches),
+                    flush=True,
+                )
+            config["compat_patches"] = list(dict.fromkeys(
+                config.get("compat_patches", []) + post_install_patches
+            ))
 
             model_output_dir = work_dir / "instantmesh_output"
             model_output_dir.mkdir(parents=True, exist_ok=True)
