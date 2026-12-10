@@ -214,68 +214,68 @@ def ensure_repo(repo_path: Path, log_path: Path) -> None:
 
 
 def patch_instantmesh_compat(repo_path: Path) -> list[str]:
-    """Apply small compatibility patches to the pinned upstream run.py.
+    """Apply small compatibility patches to the pinned upstream InstantMesh.
 
-    Newer diffusers/HF stacks require trust_remote_code=True for Zero123++'s
-    custom pipeline. The patch is idempotent and only touches the known call.
+    - Newer diffusers/HF stacks require trust_remote_code=True for Zero123++ custom pipeline.
+    - transformers>=5 removed pytorch_utils pruning helpers used by InstantMesh vendored
+      DINO ViT; head pruning is unused during inference, so provide a safe fallback
+      instead of downgrading transformers (which breaks diffusers/huggingface_hub).
+
+    Patches are idempotent and only touch known locations.
     """
-    run_py = repo_path / "run.py"
-    text = run_py.read_text(encoding="utf-8")
     applied: list[str] = []
 
+    run_py = repo_path / "run.py"
+    text = run_py.read_text(encoding="utf-8")
     if 'custom_pipeline="zero123plus"' in text and "trust_remote_code=True" not in text.split('custom_pipeline="zero123plus"', 1)[1].split(")", 1)[0]:
-        old = '''pipeline = DiffusionPipeline.from_pretrained(
+        old_call = """pipeline = DiffusionPipeline.from_pretrained(
     "sudo-ai/zero123plus-v1.2", 
     custom_pipeline="zero123plus",
     torch_dtype=torch.float16,
-)'''
-        new = '''pipeline = DiffusionPipeline.from_pretrained(
+)"""
+        new_call = """pipeline = DiffusionPipeline.from_pretrained(
     "sudo-ai/zero123plus-v1.2",
     custom_pipeline="zero123plus",
     torch_dtype=torch.float16,
     trust_remote_code=True,
-)'''
-        if old in text:
-            text = text.replace(old, new)
+)"""
+        if old_call in text:
+            text = text.replace(old_call, new_call)
             applied.append("trust_remote_code=True for Zero123++ pipeline")
         else:
             marker = 'custom_pipeline="zero123plus",'
             idx = text.find(marker)
             if idx != -1:
-                # Insert after the torch_dtype line if present, else after marker line.
                 window = text[idx:idx + 400]
                 if "torch_dtype=torch.float16," in window and "trust_remote_code=True" not in window:
                     text = text.replace("torch_dtype=torch.float16,", "torch_dtype=torch.float16,\n        trust_remote_code=True,", 1)
                     applied.append("trust_remote_code=True for Zero123++ pipeline (fallback)")
-    if applied:
+    if "trust_remote_code=True for Zero123++ pipeline" in " ".join(applied) or ("custom_pipeline=\"zero123plus\"" in text and "trust_remote_code=True" in text.split('custom_pipeline="zero123plus"', 1)[1].split(")", 1)[0]):
         run_py.write_text(text, encoding="utf-8")
+
+    dino_py = repo_path / "src" / "models" / "encoder" / "dino.py"
+    if dino_py.is_file():
+        dino = dino_py.read_text(encoding="utf-8")
+        target = "from transformers.pytorch_utils import find_pruneable_heads_and_indices, prune_linear_layer"
+        replacement = """try:
+    from transformers.pytorch_utils import find_pruneable_heads_and_indices, prune_linear_layer
+except ImportError:
+    # transformers>=5 removed these helpers; InstantMesh only uses them for optional head pruning.
+    def find_pruneable_heads_and_indices(heads, n_heads, head_size, already_pruned_heads):
+        raise RuntimeError("Head pruning unavailable with this transformers version")
+
+    def prune_linear_layer(layer, index, dim=0):
+        raise RuntimeError("Head pruning unavailable with this transformers version")"""
+        if target in dino and "Head pruning unavailable with this transformers version" not in dino:
+            dino_py.write_text(dino.replace(target, replacement), encoding="utf-8")
+            applied.append("transformers pruning-helper compat for dino.py")
     return applied
-
-
-def _transformers_compat_issue() -> str | None:
-    if importlib.util.find_spec("transformers") is None:
-        return "transformers is not installed"
-    try:
-        from transformers.pytorch_utils import find_pruneable_heads_and_indices, prune_linear_layer  # noqa: F401
-    except Exception as exc:
-        try:
-            from importlib.metadata import version
-
-            installed = version("transformers")
-        except Exception:
-            installed = "unknown"
-        return (
-            f"transformers {installed} is incompatible with pinned InstantMesh "
-            f"(missing pytorch_utils pruning helpers: {exc})"
-        )
-    return None
 
 
 def install_dependencies(log_path: Path) -> None:
     missing = [name for name in REQUIRED_MODULES if importlib.util.find_spec(name) is None]
     nvdiffrast_missing = importlib.util.find_spec("nvdiffrast") is None
-    transformers_issue = _transformers_compat_issue()
-    if not missing and not nvdiffrast_missing and transformers_issue is None:
+    if not missing and not nvdiffrast_missing:
         print("[3D-B] InstantMesh Python dependencies already available.", flush=True)
         return
 
@@ -288,17 +288,10 @@ def install_dependencies(log_path: Path) -> None:
         "mcubes": "PyMCubes",
     }
     for name in missing:
-        if name == "transformers":
-            continue  # handled by compatibility pin below
         if name == "rembg":
             packages.append("rembg[cpu]")
         else:
             packages.append(module_to_package.get(name, name))
-
-    if transformers_issue is not None:
-        print(f"[3D-B] {transformers_issue}; installing {TRANSFORMERS_COMPAT_SPEC}.", flush=True)
-        packages.append(TRANSFORMERS_COMPAT_SPEC)
-
     # Common runtime deps used by InstantMesh imports/configs.
     for extra in ("numpy", "torchvision", "tqdm", "scipy", "ninja"):
         if extra == "numpy":
@@ -322,7 +315,7 @@ def install_dependencies(log_path: Path) -> None:
         deduped.append(pkg)
 
     if deduped:
-        print(f"[3D-B] Installing dependencies: {', '.join(deduped)}", flush=True)
+        print(f"[3D-B] Installing missing dependencies: {', '.join(deduped)}", flush=True)
         code = run_logged([sys.executable, "-m", "pip", "install", *deduped], log_path)
         if code:
             tail = log_path.read_text(encoding="utf-8", errors="replace")[-5000:]
@@ -338,9 +331,6 @@ def install_dependencies(log_path: Path) -> None:
     still_missing = [name for name in REQUIRED_MODULES if importlib.util.find_spec(name) is None]
     if importlib.util.find_spec("nvdiffrast") is None:
         still_missing.append("nvdiffrast")
-    transformers_issue_after = _transformers_compat_issue()
-    if transformers_issue_after is not None:
-        still_missing.append(f"transformers compatible with InstantMesh ({transformers_issue_after})")
     if still_missing:
         raise RuntimeError("Dependency checks still failing after install: " + ", ".join(still_missing))
 
