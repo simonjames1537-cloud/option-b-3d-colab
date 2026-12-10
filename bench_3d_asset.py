@@ -209,6 +209,45 @@ def ensure_repo(repo_path: Path, log_path: Path) -> None:
         raise RuntimeError(f"Pinned InstantMesh checkout is missing run.py: {repo_path}")
 
 
+def patch_instantmesh_compat(repo_path: Path) -> list[str]:
+    """Apply small compatibility patches to the pinned upstream run.py.
+
+    Newer diffusers/HF stacks require trust_remote_code=True for Zero123++'s
+    custom pipeline. The patch is idempotent and only touches the known call.
+    """
+    run_py = repo_path / "run.py"
+    text = run_py.read_text(encoding="utf-8")
+    applied: list[str] = []
+
+    if 'custom_pipeline="zero123plus"' in text and "trust_remote_code=True" not in text.split('custom_pipeline="zero123plus"', 1)[1].split(")", 1)[0]:
+        old = '''pipeline = DiffusionPipeline.from_pretrained(
+    "sudo-ai/zero123plus-v1.2", 
+    custom_pipeline="zero123plus",
+    torch_dtype=torch.float16,
+)'''
+        new = '''pipeline = DiffusionPipeline.from_pretrained(
+    "sudo-ai/zero123plus-v1.2",
+    custom_pipeline="zero123plus",
+    torch_dtype=torch.float16,
+    trust_remote_code=True,
+)'''
+        if old in text:
+            text = text.replace(old, new)
+            applied.append("trust_remote_code=True for Zero123++ pipeline")
+        else:
+            marker = 'custom_pipeline="zero123plus",'
+            idx = text.find(marker)
+            if idx != -1:
+                # Insert after the torch_dtype line if present, else after marker line.
+                window = text[idx:idx + 400]
+                if "torch_dtype=torch.float16," in window and "trust_remote_code=True" not in window:
+                    text = text.replace("torch_dtype=torch.float16,", "torch_dtype=torch.float16,\n        trust_remote_code=True,", 1)
+                    applied.append("trust_remote_code=True for Zero123++ pipeline (fallback)")
+    if applied:
+        run_py.write_text(text, encoding="utf-8")
+    return applied
+
+
 def install_dependencies(log_path: Path) -> None:
     missing = [name for name in REQUIRED_MODULES if importlib.util.find_spec(name) is None]
     nvdiffrast_missing = importlib.util.find_spec("nvdiffrast") is None
@@ -493,7 +532,11 @@ def main(argv: list[str] | None = None) -> int:
             repo_path = Path(config["instantmesh_repo"] or work_root / "InstantMesh").expanduser().resolve()
             result["instantmesh_repo"] = str(repo_path)
             ensure_repo(repo_path, log_path)
+            patches = patch_instantmesh_compat(repo_path)
+            if patches:
+                print("[3D-B] Applied upstream compatibility patches: " + "; ".join(patches), flush=True)
             config["resolved_instantmesh_repo"] = str(repo_path)
+            config["compat_patches"] = patches
             model_config = resolve_model_config(repo_path, config["model_config"])
             config["resolved_model_config"] = str(model_config)
             result["model_config"] = str(model_config)
