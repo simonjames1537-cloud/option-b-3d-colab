@@ -322,11 +322,12 @@ except ImportError:
         r"^(?P<indent>[ \t]*)head_mask\s*=\s*self\.get_head_mask\(\s*head_mask\s*,\s*self\.config\.num_hidden_layers\s*\)\s*$",
         re.MULTILINE,
     )
-    if mask_pattern.search(dino):
+    get_head_mask_guard = "if hasattr(self, 'get_head_mask'):"
+    if get_head_mask_guard not in dino and mask_pattern.search(dino):
         def replace_mask(match):
             indent = match.group("indent")
             return (
-                f"{indent}if hasattr(self, 'get_head_mask'):\n"
+                f"{indent}{get_head_mask_guard}\n"
                 f"{indent}    head_mask = self.get_head_mask(head_mask, self.config.num_hidden_layers)\n"
                 f"{indent}elif head_mask is None:\n"
                 f"{indent}    head_mask = [None] * self.config.num_hidden_layers\n"
@@ -340,7 +341,8 @@ except ImportError:
         dino = dino.replace("self.config.use_return_dict", "self.config.return_dict")
         applied.append("return_dict config property")
 
-    if re.search(r"^\s*head_mask\s*=\s*self\.get_head_mask\(", dino, re.MULTILINE):
+    has_get_head_mask_call = bool(re.search(r"^\s*head_mask\s*=\s*self\.get_head_mask\(", dino, re.MULTILINE))
+    if has_get_head_mask_call and get_head_mask_guard not in dino:
         raise RuntimeError(
             "Could not patch the get_head_mask call in dino.py. The upstream source differs from the expected InstantMesh revision."
         )
@@ -349,7 +351,8 @@ except ImportError:
         dino_py.write_text(dino, encoding="utf-8")
 
     verified = dino_py.read_text(encoding="utf-8")
-    if re.search(r"^\s*head_mask\s*=\s*self\.get_head_mask\(", verified, re.MULTILINE):
+    has_get_head_mask_call = bool(re.search(r"^\s*head_mask\s*=\s*self\.get_head_mask\(", verified, re.MULTILINE))
+    if has_get_head_mask_call and get_head_mask_guard not in verified:
         raise RuntimeError("DINO compatibility patch verification failed: get_head_mask call remains.")
 
     return applied
