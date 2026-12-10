@@ -59,6 +59,10 @@ REQUIRED_MODULES = (
     "imageio",
 )
 
+# Pinned InstantMesh (08822c5) expects transformers 4.34.x APIs (e.g.
+# find_pruneable_heads_and_indices in transformers.pytorch_utils).
+TRANSFORMERS_COMPAT_SPEC = "transformers==4.34.1"
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -248,10 +252,30 @@ def patch_instantmesh_compat(repo_path: Path) -> list[str]:
     return applied
 
 
+def _transformers_compat_issue() -> str | None:
+    if importlib.util.find_spec("transformers") is None:
+        return "transformers is not installed"
+    try:
+        from transformers.pytorch_utils import find_pruneable_heads_and_indices, prune_linear_layer  # noqa: F401
+    except Exception as exc:
+        try:
+            from importlib.metadata import version
+
+            installed = version("transformers")
+        except Exception:
+            installed = "unknown"
+        return (
+            f"transformers {installed} is incompatible with pinned InstantMesh "
+            f"(missing pytorch_utils pruning helpers: {exc})"
+        )
+    return None
+
+
 def install_dependencies(log_path: Path) -> None:
     missing = [name for name in REQUIRED_MODULES if importlib.util.find_spec(name) is None]
     nvdiffrast_missing = importlib.util.find_spec("nvdiffrast") is None
-    if not missing and not nvdiffrast_missing:
+    transformers_issue = _transformers_compat_issue()
+    if not missing and not nvdiffrast_missing and transformers_issue is None:
         print("[3D-B] InstantMesh Python dependencies already available.", flush=True)
         return
 
@@ -264,10 +288,17 @@ def install_dependencies(log_path: Path) -> None:
         "mcubes": "PyMCubes",
     }
     for name in missing:
+        if name == "transformers":
+            continue  # handled by compatibility pin below
         if name == "rembg":
             packages.append("rembg[cpu]")
         else:
             packages.append(module_to_package.get(name, name))
+
+    if transformers_issue is not None:
+        print(f"[3D-B] {transformers_issue}; installing {TRANSFORMERS_COMPAT_SPEC}.", flush=True)
+        packages.append(TRANSFORMERS_COMPAT_SPEC)
+
     # Common runtime deps used by InstantMesh imports/configs.
     for extra in ("numpy", "torchvision", "tqdm", "scipy", "ninja"):
         if extra == "numpy":
@@ -284,13 +315,14 @@ def install_dependencies(log_path: Path) -> None:
     seen = set()
     deduped = []
     for pkg in packages:
-        if pkg.lower() in seen:
+        key = pkg.lower()
+        if key in seen:
             continue
-        seen.add(pkg.lower())
+        seen.add(key)
         deduped.append(pkg)
 
     if deduped:
-        print(f"[3D-B] Installing missing dependencies: {', '.join(deduped)}", flush=True)
+        print(f"[3D-B] Installing dependencies: {', '.join(deduped)}", flush=True)
         code = run_logged([sys.executable, "-m", "pip", "install", *deduped], log_path)
         if code:
             tail = log_path.read_text(encoding="utf-8", errors="replace")[-5000:]
@@ -306,6 +338,9 @@ def install_dependencies(log_path: Path) -> None:
     still_missing = [name for name in REQUIRED_MODULES if importlib.util.find_spec(name) is None]
     if importlib.util.find_spec("nvdiffrast") is None:
         still_missing.append("nvdiffrast")
+    transformers_issue_after = _transformers_compat_issue()
+    if transformers_issue_after is not None:
+        still_missing.append(f"transformers compatible with InstantMesh ({transformers_issue_after})")
     if still_missing:
         raise RuntimeError("Dependency checks still failing after install: " + ", ".join(still_missing))
 
