@@ -55,7 +55,7 @@ REQUIRED_MODULES = (
     "onnxruntime",
     "trimesh",
     "xatlas",
-    "pymcubes",
+    "mcubes",  # pip package: PyMCubes
     "imageio",
 )
 
@@ -222,7 +222,7 @@ def install_dependencies(log_path: Path) -> None:
         "pytorch_lightning": "pytorch-lightning",
         "huggingface_hub": "huggingface-hub",
         "onnxruntime": "onnxruntime",
-        "pymcubes": "PyMCubes",
+        "mcubes": "PyMCubes",
     }
     for name in missing:
         if name == "rembg":
