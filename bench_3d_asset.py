@@ -281,32 +281,52 @@ def _pkg_version(name: str) -> str | None:
 
 
 def _runtime_compat_repairs() -> list[str]:
-    """Detect known-broken package combos (e.g. leftover from a bad downgrade)."""
-    repairs: list[str] = []
-    # The earlier bad run downgraded huggingface_hub to 0.17.3, which breaks
-    # diffusers 0.43.0 (ImportError: cannot import name 'HF_HOME' ...).
-    if importlib.util.find_spec("diffusers") is not None:
-        try:
-            from huggingface_hub.constants import HF_HOME  # noqa: F401
-        except Exception:
-            repairs.append("huggingface_hub>=1.32.0,<3.0")
-    # The bad run also downgraded transformers/tokenizers; restore compatible versions.
-    tv = _pkg_version("transformers")
-    if tv and tv.startswith("4.34."):
-        repairs.append("transformers>=4.41.0,<6.0")
-    tokv = _pkg_version("tokenizers")
-    if tokv and tokv.startswith("0.14."):
-        repairs.append("tokenizers>=0.19,<1.0")
-    # De-dup while preserving order.
-    seen: set[str] = set()
-    out: list[str] = []
-    for r in repairs:
-        k = r.lower()
-        if k in seen:
-            continue
-        seen.add(k)
-        out.append(r)
-    return out
+    """Detect known-broken package combos (e.g. leftover from a bad downgrade).
+
+    Runs in a subprocess so post-install checks see on-disk package state rather
+    than stale modules cached in this process.
+    """
+    code = r"""
+import importlib.util, json
+repairs = []
+# The earlier bad run downgraded huggingface_hub to 0.17.3, which breaks
+# diffusers 0.43.0 (ImportError: cannot import name 'HF_HOME' ...).
+if importlib.util.find_spec('diffusers') is not None:
+    try:
+        from huggingface_hub.constants import HF_HOME  # noqa: F401
+    except Exception:
+        repairs.append('huggingface_hub>=1.32.0,<3.0')
+try:
+    from importlib.metadata import version
+except Exception:
+    version = lambda name: None
+try:
+    tv = version('transformers')
+except Exception:
+    tv = None
+if tv and str(tv).startswith('4.34.'):
+    repairs.append('transformers>=4.41.0,<6.0')
+try:
+    tokv = version('tokenizers')
+except Exception:
+    tokv = None
+if tokv and str(tokv).startswith('0.14.'):
+    repairs.append('tokenizers>=0.19,<1.0')
+seen=set(); out=[]
+for r in repairs:
+    k=r.lower()
+    if k in seen: continue
+    seen.add(k); out.append(r)
+print(json.dumps(out))
+"""
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    if proc.returncode != 0:
+        return []
+    try:
+        data = json.loads((proc.stdout or "").strip() or "[]")
+        return [str(x) for x in data] if isinstance(data, list) else []
+    except Exception:
+        return []
 
 
 def install_dependencies(log_path: Path) -> None:
@@ -378,6 +398,16 @@ def install_dependencies(log_path: Path) -> None:
         still_missing.append("runtime compat repairs still needed: " + ", ".join(repairs_after))
     if still_missing:
         raise RuntimeError("Dependency checks still failing after install: " + ", ".join(still_missing))
+
+    # Log resolved versions (useful when Colab runtime packages drift).
+    version_names = ["torch", "diffusers", "transformers", "huggingface_hub", "tokenizers", "xformers"]
+    resolved = []
+    for name in version_names:
+        v = _pkg_version(name)
+        if v:
+            resolved.append(f"{name}={v}")
+    if resolved:
+        print("[3D-B] Resolved runtime package versions: " + ", ".join(resolved), flush=True)
 
 
 def torch_info() -> dict:
