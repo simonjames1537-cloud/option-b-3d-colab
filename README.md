@@ -14,7 +14,7 @@ Per run (`<work>/<job_id>/`):
 - `instantmesh_output/<config>/images/<name>.png` — generated multiview image
 - `instantmesh_output/<config>/meshes/<name>.obj` — reconstructed mesh (and `.mtl`/`.png` when texture export is enabled)
 - `instantmesh_output/<config>/videos/<name>.mp4` — optional turntable preview
-- `results.json`, `meta.json`, `run.log`, `telemetry.jsonl`, preserved input copy
+- `results.json` (includes per-stage `stage_log` time/VRAM when upstream logging hooks apply), `meta.json`, `run.log`, `telemetry.jsonl`, preserved input copy
 
 ## Colab (recommended first)
 
@@ -24,6 +24,17 @@ For a low-risk smoke test:
 - `instant-mesh-large.yaml`
 - `view=6`, `diffusion_steps=75`
 - `export_texmap=false`, `save_video=false` (enable after mesh smoke passes)
+- The runner chunks the FlexiCubes weight MLP by default (`flexicubes_chunk=131072`), so `instant-mesh-large` fits a T4 without lowering `grid_res` (the unchunked upstream gather is a 15 GiB single allocation at `grid_res=128`).
+- If VRAM is still tight, lower `flexicubes_chunk` to `65536` or `32768` first — it only bounds a temporary and does not change mesh quality.
+- Only if that is not enough, set `grid_res=64` (`--grid-res 64` or `"grid_res": 64`) for ~8x less FlexiCubes memory at lower mesh detail.
+
+Before spending a Colab run, verify the patches apply to the pinned upstream revision (no GPU needed):
+
+```bash
+python tools/kaggle_3d_multiview_bench/check_patches.py
+```
+
+It fetches the three patched upstream files, asserts all 8 patches apply idempotently, and proves the chunked math equals the upstream full-tensor math. Add `--repo path/to/InstantMesh` to check a local checkout instead.
 
 ## Local / manual run
 
@@ -46,5 +57,6 @@ python tools/kaggle_3d_multiview_bench/bench_3d_asset.py \
 - **Upstream pinned:** `TencentARC/InstantMesh` @ `08822c52fdc399b93ea00e4fa9e596344ed52ccc` (Apache-2.0 repo license; review model/weight/dependency licenses before commercial use).
 - **Models downloaded at runtime:** Zero123++ (`sudo-ai/zero123plus-v1.2`) + InstantMesh weights from Hugging Face (`TencentARC/InstantMesh`) unless already cached.
 - **CUDA required by default.** CPU is exposed as an explicit override but is expected to be impractical.
+- **FlexiCubes VRAM knob:** `flexicubes_chunk` (config) / `--flexicubes-chunk` (CLI) / `FC chunk` (notebook) sets cubes per weight-MLP chunk, passed to the patched decoder as `OPTION_B_FLEXICUBES_CHUNK`. Default `131072` ≈ 1 GiB temporary at `grid_res=128`; valid range 4096–1048576.
 - **Texture export** (`--export_texmap`) can be slow (UV unwrapping). **Video** uses extra rendering time.
 - Compare against the Option A TripoSR baseline on the same input before claiming quality improvement.

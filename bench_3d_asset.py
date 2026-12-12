@@ -42,6 +42,10 @@ DEFAULT_CONFIG = {
     "install_dependencies": True,
     "dependency_profile": "modern",
     "require_cuda": True,
+    "grid_res": 0,  # 0 = keep the value from the InstantMesh YAML (128 upstream)
+    # Cubes evaluated per FlexiCubes weight-MLP chunk. The upstream gather is one
+    # 15 GiB temporary at grid_res=128; 131072 cubes bounds it at ~1 GiB.
+    "flexicubes_chunk": 131072,
 }
 # Import name -> pip package, for modules whose names differ.
 MODULE_TO_PACKAGE = {
@@ -129,6 +133,8 @@ def load_config(config_path: str | None) -> dict:
     config["scale"] = float(config.get("scale", 1.0))
     config["distance"] = float(config.get("distance", 4.5))
     config["view"] = int(config.get("view", 6))
+    config["grid_res"] = int(config.get("grid_res") or 0)
+    config["flexicubes_chunk"] = int(config.get("flexicubes_chunk") or DEFAULT_CONFIG["flexicubes_chunk"])
     config["dependency_profile"] = str(config.get("dependency_profile") or "modern").strip().lower()
     if config["dependency_profile"] not in DEPENDENCY_PROFILES:
         raise ValueError(f"dependency_profile must be one of: {', '.join(DEPENDENCY_PROFILES)}.")
@@ -141,6 +147,10 @@ def load_config(config_path: str | None) -> dict:
         raise ValueError("view must be 4 or 6.")
     if config["scale"] <= 0 or config["distance"] <= 0:
         raise ValueError("scale and distance must be greater than 0.")
+    if config["grid_res"] and not 32 <= config["grid_res"] <= 128:
+        raise ValueError("grid_res must be 0 (keep YAML value) or between 32 and 128.")
+    if not 4096 <= config["flexicubes_chunk"] <= 1048576:
+        raise ValueError("flexicubes_chunk must be between 4096 and 1048576 cubes.")
     if config.get("job_id"):
         config["job_id"] = str(config["job_id"]).strip()
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", config["job_id"]):
@@ -216,14 +226,17 @@ def subprocess_env() -> dict:
     return env
 
 
-def run_logged(command: list[str], log_path: Path, cwd: Path | None = None) -> int:
+def run_logged(command: list[str], log_path: Path, cwd: Path | None = None, extra_env: dict | None = None) -> int:
     print("[3D-B] " + " ".join(command), flush=True)
+    env = subprocess_env()
+    if extra_env:
+        env.update(extra_env)
     with log_path.open("a", encoding="utf-8") as log:
         log.write("\n$ " + " ".join(command) + "\n")
         process = subprocess.Popen(
             command,
             cwd=str(cwd) if cwd else None,
-            env=subprocess_env(),
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -372,7 +385,135 @@ except ImportError:
     if has_get_head_mask_call and get_head_mask_guard not in verified:
         raise RuntimeError("DINO compatibility patch verification failed: get_head_mask call remains.")
 
+    applied.extend(patch_instantmesh_memory(repo_path))
     return applied
+
+
+OPTB_CHUNK_MARKER = "[option-b] chunked FlexiCubes weight"
+OPTB_STAGE_PREFIX = "[optb-stage]"
+
+# Exact, chunked equivalent of the upstream block in OSGDecoder.get_geometry_prediction.
+# The upstream code gathers (1, n_cubes*8, 3*triplane_dim) in one go: for grid_res=128 and
+# triplane_dim=80 that is 16,777,216 x 240 x 4 B = 15.00 GiB. net_weight is a per-row MLP,
+# so evaluating it chunk-by-chunk gives the same result with a bounded temporary.
+_OPTB_CHUNK_TEMPLATE = (
+    "{i}# " + OPTB_CHUNK_MARKER + " (set OPTION_B_FLEXICUBES_CHUNK to tune; default 131072 cubes)\n"
+    "{i}import os as _optb_os\n"
+    "{i}_optb_chunk = max(1, int(_optb_os.environ.get('OPTION_B_FLEXICUBES_CHUNK', '131072')))\n"
+    "{i}_optb_weights = []\n"
+    "{i}if flexicubes_indices.ndim == 3:\n"
+    "{i}    _optb_cube_axis = 1\n"
+    "{i}else:\n"
+    "{i}    _optb_cube_axis = 0\n"
+    "{i}for _optb_start in range(0, flexicubes_indices.shape[_optb_cube_axis], _optb_chunk):\n"
+    "{i}    if flexicubes_indices.ndim == 3:\n"
+    "{i}        _optb_idx = flexicubes_indices[:, _optb_start:_optb_start + _optb_chunk]\n"
+    "{i}    else:\n"
+    "{i}        _optb_idx = flexicubes_indices[_optb_start:_optb_start + _optb_chunk]\n"
+    "{i}    _optb_cube_count = _optb_idx.shape[_optb_cube_axis]\n"
+    "{i}    grid_features = torch.index_select(input=sampled_features, index=_optb_idx.reshape(-1), dim=1)\n"
+    "{i}    grid_features = grid_features.reshape(\n"
+    "{i}        sampled_features.shape[0], _optb_cube_count,\n"
+    "{i}        _optb_idx.shape[-1] * sampled_features.shape[-1])\n"
+    "{i}    _optb_weights.append(self.net_weight(grid_features) * 0.1)\n"
+    "{i}    del grid_features\n"
+    "{i}weight = torch.cat(_optb_weights, dim=1)\n"
+    "{i}del _optb_weights"
+)
+_OPTB_CHUNK_TARGET = re.compile(
+    r"^(?P<indent>[ \t]*)grid_features\s*=\s*torch\.index_select\(.*?\n"
+    r"(?P=indent)weight\s*=\s*self\.net_weight\(grid_features\)\s*\*\s*0\.1[ \t]*$",
+    re.MULTILINE | re.DOTALL,
+)
+
+_OPTB_LOG_HELPER = """
+# [option-b] stage logging helper
+import time as _optb_time
+_optb_t0 = _optb_time.perf_counter()
+def _optb_log(stage):
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        print(f"[optb-stage] name={stage} t={_optb_time.perf_counter() - _optb_t0:.1f}s "
+              f"alloc_gib={torch.cuda.memory_allocated() / 2**30:.2f} "
+              f"stage_peak_gib={torch.cuda.max_memory_allocated() / 2**30:.2f} "
+              f"reserved_gib={torch.cuda.memory_reserved() / 2**30:.2f}", flush=True)
+        torch.cuda.reset_peak_memory_stats()
+"""
+
+
+def patch_instantmesh_memory(repo_path: Path) -> list[str]:
+    """Idempotent VRAM patches: chunk the FlexiCubes weight MLP and add per-stage VRAM logging."""
+    applied: list[str] = []
+
+    synth = repo_path / "src" / "models" / "renderer" / "synthesizer_mesh.py"
+    if not synth.is_file():
+        raise RuntimeError(f"InstantMesh synthesizer not found: {synth}")
+    text = synth.read_text(encoding="utf-8")
+    if OPTB_CHUNK_MARKER not in text:
+        match = _OPTB_CHUNK_TARGET.search(text)
+        if not match:
+            raise RuntimeError(
+                "Could not patch the FlexiCubes index_select in synthesizer_mesh.py. "
+                "The upstream source differs from the expected InstantMesh revision."
+            )
+        replacement = _OPTB_CHUNK_TEMPLATE.format(i=match.group("indent"))
+        text = text[:match.start()] + replacement + text[match.end():]
+        synth.write_text(text, encoding="utf-8")
+        applied.append("chunked FlexiCubes weight MLP (bounds the 15 GiB index_select)")
+    if OPTB_CHUNK_MARKER not in synth.read_text(encoding="utf-8"):
+        raise RuntimeError("FlexiCubes chunk patch verification failed.")
+
+    run_py = repo_path / "run.py"
+    if run_py.is_file():
+        text = run_py.read_text(encoding="utf-8")
+        if "_optb_log" not in text:
+            original = text
+            helper_anchor = "from src.utils.infer_util import remove_background, resize_foreground, save_video\n"
+            hooks = [
+                ("model = model.eval()\n", "_optb_log('models_loaded')\n", ""),
+                ("input_cameras = get_zero123plus_input_cameras(", None, None),
+                ("        planes = model.forward_planes(images, input_cameras)\n", "        _optb_log('planes_done')\n", ""),
+                ("        print(f\"Mesh saved to {mesh_path_idx}\")\n", "        _optb_log('mesh_saved')\n", ""),
+            ]
+            if helper_anchor in text and all(h[0] in text for h in hooks):
+                text = text.replace(helper_anchor, helper_anchor + _OPTB_LOG_HELPER, 1)
+                text = text.replace(hooks[0][0], hooks[0][0] + hooks[0][1], 1)
+                text = text.replace(hooks[1][0], "_optb_log('multiview_done')\n" + hooks[1][0], 1)
+                text = text.replace(hooks[2][0], hooks[2][0] + hooks[2][1], 1)
+                text = text.replace(hooks[3][0], hooks[3][0] + hooks[3][1], 1)
+                if text != original:
+                    run_py.write_text(text, encoding="utf-8")
+                    applied.append("per-stage VRAM/timing log lines in run.py")
+    return applied
+
+
+def write_grid_res_override(model_config: Path, grid_res: int, work_dir: Path) -> Path:
+    """Copy the YAML with a different grid_res. The file name must stay identical: run.py derives
+    the checkpoint name and the output folder from the YAML basename."""
+    text = model_config.read_text(encoding="utf-8")
+    new_text, count = re.subn(r"^(\s*grid_res:\s*)\d+", rf"\g<1>{grid_res}", text, count=1, flags=re.MULTILINE)
+    if count != 1:
+        raise RuntimeError(f"grid_res not found in {model_config}")
+    out_dir = work_dir / "config_override"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / model_config.name
+    out.write_text(new_text, encoding="utf-8")
+    return out
+
+
+def parse_stage_log(log_path: Path) -> list[dict]:
+    stages: list[dict] = []
+    if not log_path.is_file():
+        return stages
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.startswith(OPTB_STAGE_PREFIX):
+            continue
+        record: dict = {}
+        for token in line[len(OPTB_STAGE_PREFIX):].split():
+            key, _, value = token.partition("=")
+            record[key] = value if key == "name" else float(value.rstrip("s"))
+        stages.append(record)
+    return stages
 
 
 def package_versions() -> dict:
@@ -592,6 +733,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--diffusion-steps", type=int, default=None)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--view", type=int, choices=(4, 6), default=None)
+    parser.add_argument("--grid-res", type=int, default=None,
+                        help="Override FlexiCubes grid_res from the YAML (upstream 128; lower = coarser mesh, less VRAM).")
+    parser.add_argument("--flexicubes-chunk", type=int, default=None,
+                        help="Cubes per FlexiCubes weight-MLP chunk (default 131072; lower = less VRAM).")
     parser.add_argument("--scale", type=float, default=None)
     parser.add_argument("--distance", type=float, default=None)
     parser.add_argument("--export-texmap", action="store_true", default=None)
@@ -637,6 +782,8 @@ def main(argv: list[str] | None = None) -> int:
             "diffusion_steps": args.diffusion_steps,
             "seed": args.seed,
             "view": args.view,
+            "grid_res": args.grid_res,
+            "flexicubes_chunk": args.flexicubes_chunk,
             "scale": args.scale,
             "distance": args.distance,
             "export_texmap": args.export_texmap,
@@ -698,6 +845,8 @@ def main(argv: list[str] | None = None) -> int:
             config["resolved_instantmesh_repo"] = str(repo_path)
             config["compat_patches"] = patches
             model_config = resolve_model_config(repo_path, config["model_config"])
+            if config["grid_res"]:
+                model_config = write_grid_res_override(model_config, config["grid_res"], work_dir)
             config["resolved_model_config"] = str(model_config)
             result["model_config"] = str(model_config)
 
@@ -722,8 +871,16 @@ def main(argv: list[str] | None = None) -> int:
             model_output_dir = work_dir / "instantmesh_output"
             model_output_dir.mkdir(parents=True, exist_ok=True)
             command = build_command(config, input_path, model_output_dir, repo_path, model_config)
+            # Consumed by the patched FlexiCubes decoder; keeps the largest single
+            # allocation proportional to the chunk size instead of the full grid.
+            inference_env = {"OPTION_B_FLEXICUBES_CHUNK": str(config["flexicubes_chunk"])}
+            print(
+                f"[3D-B] FlexiCubes chunk = {config['flexicubes_chunk']} cubes "
+                f"(grid_res={config['grid_res'] or 'yaml'})",
+                flush=True,
+            )
             stage_started = time.perf_counter()
-            return_code = run_logged(command, log_path, cwd=repo_path)
+            return_code = run_logged(command, log_path, cwd=repo_path, extra_env=inference_env)
             generation_seconds = round(time.perf_counter() - stage_started, 3)
             if return_code:
                 tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
@@ -757,6 +914,7 @@ def main(argv: list[str] | None = None) -> int:
         result["total_time_s"] = round(time.perf_counter() - started, 3)
         result["run_log_file"] = str(log_path) if log_path.is_file() else None
         result["telemetry_file"] = str(telemetry_path) if telemetry_path.is_file() else None
+        result["stage_log"] = parse_stage_log(log_path)
         write_json(result_path, result)
         meta = {
             "job_id": result.get("job_id"),
@@ -765,6 +923,8 @@ def main(argv: list[str] | None = None) -> int:
             "input_sha256": result.get("input_sha256"),
             "upstream": result["upstream"],
             "model_config": result.get("model_config"),
+            "flexicubes_chunk": (result.get("config") or {}).get("flexicubes_chunk"),
+            "grid_res": (result.get("config") or {}).get("grid_res"),
             "config": result.get("config"),
             "outputs": result.get("outputs", {}),
             "timings_s": {"generation_seconds": result.get("generation_seconds"), "total_time_s": result.get("total_time_s")},
